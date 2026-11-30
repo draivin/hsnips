@@ -44,6 +44,20 @@ function matchSuffixPrefix(context: string, trigger: string) {
   return null;
 }
 
+function getSnippetContext(document: vscode.TextDocument, position: vscode.Position): ContextInfo | null {
+  const hscopes = vscode.extensions.getExtension<HScopesAPI>('draivin.hscopes')?.exports;
+  const result = hscopes?.getScopeAtResult?.(document, position);
+  if (result?.status === 'ready') return { scopes: result.token.scopes };
+  if (result?.status === 'no-grammar') return { scopes: [] };
+  // Leave context-filtered snippets out until HyperScopes has current tokens.
+  if (result?.status === 'pending') return null;
+
+  // Older HyperScopes releases only provide the synchronous lookup.
+  if (document.languageId === 'plaintext') return { scopes: [] };
+  const token = hscopes?.getScopeAt(document, position);
+  return token ? { scopes: token.scopes } : null;
+}
+
 export function getCompletions(
   document: vscode.TextDocument,
   position: vscode.Position,
@@ -76,14 +90,7 @@ export function getCompletions(
   for (const snippet of snippets) {
     if (snippet.contextFilter) {
       if (snippetContext === undefined) {
-        // HScopes does not resolve plaintext scopes. For other languages, its grammar may not be ready yet.
-        const scopes =
-          document.languageId === 'plaintext'
-            ? []
-            : vscode.extensions
-                .getExtension<HScopesAPI>('draivin.hscopes')
-                ?.exports?.getScopeAt(document, position)?.scopes;
-        snippetContext = scopes ? { scopes } : null;
+        snippetContext = getSnippetContext(document, position);
       }
       if (!snippetContext || !snippet.contextFilter(snippetContext)) continue;
     }

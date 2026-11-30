@@ -28,6 +28,8 @@ beforeEach(() => {
   host.files = {};
   host.scopes = ['text.tex.latex'];
   host.scopeReads = 0;
+  host.scopeResult = undefined;
+  host.cachedScopeReads = 0;
   host.multiLineContext = 20;
 });
 afterEach(() => host.close());
@@ -134,6 +136,25 @@ test('plaintext passes empty scopes to context filters without querying HyperSco
   const doc = new Document('alp', 'plaintext');
   const defs = parse(snippet('alpha', 'expanded', '', 'context.scopes.length === 0'));
   assert.deepEqual(getCompletions(doc, cursor(doc), defs).map((result) => result.label), ['alpha']);
+  assert.equal(host.scopeReads, 0);
+});
+
+test('cached scope lookups distinguish pending, ready and no grammar', () => {
+  const definitions = parse([
+    snippet('alpha', 'math', '', 'context.scopes.includes("meta.math")'),
+    snippet('alpine', 'no grammar', '', 'context.scopes.length === 0'),
+    snippet('alps', 'anywhere'),
+  ].join('\n'));
+  const doc = new Document('alp');
+  const suggest = () => getCompletions(doc, cursor(doc), definitions).map((result) => result.label);
+
+  host.scopeResult = { status: 'pending' };
+  assert.deepEqual(suggest(), ['alps']);
+  host.scopeResult = { status: 'ready', token: { scopes: ['meta.math'] } };
+  assert.deepEqual(suggest(), ['alpha', 'alps']);
+  host.scopeResult = { status: 'no-grammar' };
+  assert.deepEqual(suggest(), ['alpine', 'alps']);
+  assert.equal(host.cachedScopeReads, 3);
   assert.equal(host.scopeReads, 0);
 });
 

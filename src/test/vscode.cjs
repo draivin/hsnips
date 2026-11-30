@@ -152,6 +152,8 @@ function createHost() {
     files: {},
     scopes: ['text.tex.latex'],
     scopeReads: 0,
+    scopeResult: undefined,
+    cachedScopeReads: 0,
     multiLineContext: 20,
     provider: undefined,
     vscode: {
@@ -174,6 +176,10 @@ function createHost() {
           return {
             activate: () => Promise.resolve(),
             exports: {
+              getScopeAtResult: host.scopeResult === undefined ? undefined : () => {
+                host.cachedScopeReads++;
+                return host.scopeResult;
+              },
               getScopeAt() {
                 host.scopeReads++;
                 return host.scopes === null ? null : { scopes: host.scopes };
