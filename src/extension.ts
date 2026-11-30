@@ -4,7 +4,7 @@ import * as path from 'path';
 import openExplorer = require('open-file-explorer');
 import { HSnippet } from './hsnippet';
 import { HSnippetInstance } from './hsnippetInstance';
-import { parse } from './parser';
+import { parse, SnippetParseError } from './parser';
 import { getOldGlobalSnippetDir, getSnippetDirInfo, SnippetDirType } from './utils';
 import { getCompletions, CompletionInfo } from './completion';
 import { COMPLETIONS_TRIGGERS } from './consts';
@@ -15,7 +15,8 @@ interface LanguageSnippets {
   manual: HSnippet[];
 }
 
-const SNIPPETS_BY_LANGUAGE = new Map<string, LanguageSnippets>();
+let snippetsByLanguage = new Map<string, LanguageSnippets>();
+let snippetsByFile = new Map<string, HSnippet[]>();
 const SNIPPET_STACK: HSnippetInstance[] = [];
 
 let insertingSnippet = false;
@@ -53,7 +54,7 @@ async function refreshSnippetBlocks(editor: vscode.TextEditor) {
 }
 
 function getLanguageSnippets(document: vscode.TextDocument) {
-  return SNIPPETS_BY_LANGUAGE.get(document.languageId.toLowerCase()) ?? SNIPPETS_BY_LANGUAGE.get('all');
+  return snippetsByLanguage.get(document.languageId.toLowerCase()) ?? snippetsByLanguage.get('all');
 }
 
 function updateTabContext(editor = vscode.window.activeTextEditor) {
@@ -64,50 +65,65 @@ function updateTabContext(editor = vscode.window.activeTextEditor) {
   );
 }
 
-async function loadSnippets(context: vscode.ExtensionContext) {
-  SNIPPETS_BY_LANGUAGE.clear();
-  const snippetsByLanguage = new Map<string, HSnippet[]>();
-
-  const snippetDirInfo = getSnippetDirInfo(context);
-  if (snippetDirInfo === null) {
-    updateTabContext();
+function loadSnippets(context: vscode.ExtensionContext, diagnostics: vscode.DiagnosticCollection) {
+  const directory = getSnippetDirInfo(context).path;
+  let files: string[];
+  try {
+    if (!existsSync(directory)) mkdirSync(directory, { recursive: true });
+    files = readdirSync(directory);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    void vscode.window.showWarningMessage(`HyperSnips could not read ${directory}\n${message}`);
     return;
   }
 
-  const snippetDirPath = snippetDirInfo.path;
+  const nextFiles = new Map<string, HSnippet[]>();
+  const localSnippets = new Map<string, HSnippet[]>();
+  const problems: [vscode.Uri, vscode.Diagnostic[]][] = [];
+  for (const file of files) {
+    const extension = path.extname(file);
+    if (extension.toLowerCase() !== '.hsnips') continue;
 
-  if (!existsSync(snippetDirPath)) {
-    mkdirSync(snippetDirPath, { recursive: true });
-  }
+    const filename = path.join(directory, file);
+    let definitions: HSnippet[] | undefined;
+    try {
+      definitions = parse(readFileSync(filename, 'utf8'));
+    } catch (error) {
+      const line = error instanceof SnippetParseError ? error.line - 1 : 0;
+      const message = error instanceof Error ? error.message : String(error);
+      const diagnostic = new vscode.Diagnostic(new vscode.Range(line, 0, line, 1), message);
+      diagnostic.source = 'HyperSnips';
+      problems.push([vscode.Uri.file(filename), [diagnostic]]);
+      definitions = snippetsByFile.get(filename);
+    }
 
-  for (let file of readdirSync(snippetDirPath)) {
-    if (path.extname(file).toLowerCase() != '.hsnips') continue;
-
-    let filePath = path.join(snippetDirPath, file);
-    let fileData = readFileSync(filePath, 'utf8');
-
-    let language = path.basename(file, '.hsnips').toLowerCase();
-
-    snippetsByLanguage.set(language, parse(fileData));
-  }
-
-  let globalSnippets = snippetsByLanguage.get('all');
-  if (globalSnippets) {
-    for (let [language, snippetList] of snippetsByLanguage) {
-      if (language != 'all') snippetList.push(...globalSnippets);
+    if (definitions) {
+      nextFiles.set(filename, definitions);
+      localSnippets.set(path.basename(file, extension).toLowerCase(), definitions);
     }
   }
 
-  // Sort snippets by descending priority.
-  for (const [language, snippetList] of snippetsByLanguage) {
+  const nextLanguages = new Map<string, LanguageSnippets>();
+  const globalSnippets = localSnippets.get('all') ?? [];
+  for (const [language, definitions] of localSnippets) {
+    const snippetList = language === 'all' ? [...definitions] : [...definitions, ...globalSnippets];
     snippetList.sort((a, b) => b.priority - a.priority);
-    SNIPPETS_BY_LANGUAGE.set(language, {
+    nextLanguages.set(language, {
       all: snippetList,
       automatic: snippetList.filter((snippet) => snippet.automatic),
       manual: snippetList.filter((snippet) => !snippet.automatic),
     });
   }
-  updateTabContext();
+  snippetsByFile = nextFiles;
+  snippetsByLanguage = nextLanguages;
+  diagnostics.clear();
+  diagnostics.set(problems);
+  if (problems.length > 0) {
+    const [uri, [first]] = problems[0];
+    const location = `${path.basename(uri.fsPath)}:${first.range.start.line + 1}`;
+    void vscode.window.showWarningMessage(`HyperSnips could not reload ${location}. ${first.message}`);
+  }
+  return updateTabContext();
 }
 
 // This function may be called after a snippet expansion, in which case the original text was
@@ -216,7 +232,9 @@ export function activate(context: vscode.ExtensionContext) {
     }
   }
 
-  loadSnippets(context);
+  const diagnostics = vscode.languages.createDiagnosticCollection('hsnips');
+  context.subscriptions.push(diagnostics);
+  loadSnippets(context, diagnostics);
   context.subscriptions.push(vscode.window.onDidChangeActiveTextEditor((editor) => updateTabContext(editor)));
 
   context.subscriptions.push(
@@ -241,7 +259,7 @@ export function activate(context: vscode.ExtensionContext) {
   );
 
   context.subscriptions.push(
-    vscode.commands.registerCommand('hsnips.reloadSnippets', () => loadSnippets(context))
+    vscode.commands.registerCommand('hsnips.reloadSnippets', () => loadSnippets(context, diagnostics))
   );
 
   context.subscriptions.push(
@@ -296,7 +314,7 @@ export function activate(context: vscode.ExtensionContext) {
   context.subscriptions.push(
     vscode.workspace.onDidSaveTextDocument((document) => {
       if (document.languageId == 'hsnips') {
-        loadSnippets(context);
+        loadSnippets(context, diagnostics);
       }
     })
   );

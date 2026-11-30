@@ -180,6 +180,8 @@ function createHost() {
   const host = {
     context: { globalStorageUri: { fsPath: storagePath }, subscriptions: [] },
     files: {},
+    diagnostics: new Map(),
+    warnings: [],
     scopes: ['text.tex.latex'],
     scopeReads: 0,
     scopeResult: undefined,
@@ -190,6 +192,13 @@ function createHost() {
       Position,
       Range,
       Selection,
+      Uri: { file: (fsPath) => ({ fsPath }) },
+      Diagnostic: class {
+        constructor(range, message) {
+          this.range = range;
+          this.message = message;
+        }
+      },
       CompletionItem: class {
         constructor(label) { this.label = label; }
       },
@@ -224,6 +233,15 @@ function createHost() {
         },
       },
       languages: {
+        createDiagnosticCollection() {
+          return {
+            clear: () => host.diagnostics.clear(),
+            set(entries) {
+              for (const [uri, diagnostics] of entries) host.diagnostics.set(uri.fsPath, diagnostics);
+            },
+            dispose: () => host.diagnostics.clear(),
+          };
+        },
         registerCompletionItemProvider(_, provider) {
           host.provider = provider;
           return { dispose: () => { host.provider = undefined; } };
@@ -231,6 +249,7 @@ function createHost() {
       },
       window: {
         activeTextEditor: undefined,
+        showWarningMessage: (message) => { host.warnings.push(message); },
         onDidChangeActiveTextEditor: ignore,
         onDidChangeVisibleTextEditors: subscribe(visibleEditorListeners),
         onDidChangeTextEditorSelection: ignore,

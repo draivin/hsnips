@@ -26,6 +26,7 @@ try {
 
 beforeEach(() => {
   host.files = {};
+  host.warnings.length = 0;
   host.scopes = ['text.tex.latex'];
   host.scopeReads = 0;
   host.scopeResult = undefined;
@@ -306,6 +307,45 @@ test('reload and snippet saves rebuild the automatic trigger list', async () => 
   await type(second, 'o');
   assert.equal(second.document.text, 'do');
   assert.equal(second.document.textReads, 0);
+});
+
+test('a broken snippet file keeps its last good definitions while valid files reload', async () => {
+  start({ 'latex.hsnips': snippet('alpine', 'local'), 'all.hsnips': snippet('alpha', 'global') });
+  const document = new Document('al');
+  const labels = () => host.provider.provideCompletionItems(document, cursor(document)).map((item) => item.label);
+  const reload = () => host.vscode.commands.executeCommand('hsnips.reloadSnippets');
+  assert.deepEqual(labels(), ['alpine', 'alpha']);
+
+  host.files['latex.hsnips'] = ['# first line', '', 'snippet broken', '``rv = ;``', 'endsnippet'].join('\r\n');
+  host.files['all.hsnips'] = snippet('alps', 'new global');
+  await reload();
+  await reload();
+  assert.deepEqual(labels(), ['alpine', 'alps']);
+  const filename = path.join(host.context.globalStorageUri.fsPath, 'hsnips', 'latex.hsnips');
+  const [diagnostic] = host.diagnostics.get(filename);
+  assert.equal(diagnostic.range.start.line, 3);
+  assert.match(diagnostic.message, /Unexpected token/);
+  assert.match(host.warnings[0], /latex\.hsnips:4/);
+
+  host.files['latex.hsnips'] = snippet('algebra', 'repaired');
+  await reload();
+  assert.deepEqual(labels(), ['algebra', 'alps']);
+  assert.equal(host.diagnostics.size, 0);
+
+  delete host.files['latex.hsnips'];
+  await reload();
+  assert.deepEqual(labels(), ['alps']);
+});
+
+test('parser errors report input lines for global code, context and regex headers', () => {
+  const cases = [
+    [4, ['# comment', 'global', 'const value = 1;', 'throw new Error("bad global");', 'endglobal']],
+    [2, ['# comment', 'context ()', 'snippet example', 'text', 'endsnippet']],
+    [2, ['# comment', 'snippet `(`', 'text', 'endsnippet']],
+  ];
+  for (const [line, source] of cases) {
+    assert.throws(() => parse(source.join('\n')), { name: 'SnippetParseError', line });
+  }
 });
 
 test('plain tab stops remain editable without submitting block edits', async () => {

@@ -1,19 +1,37 @@
+import { compileFunction } from 'node:vm';
 import { HSnippet, IHSnippetHeader, GeneratorFunction, ContextFilter } from './hsnippet';
 import { getInitialTabstopContents } from './snippetLayout';
 
 const CODE_DELIMITER = '``';
 const CODE_DELIMITER_REGEX = /``(?!`)/;
 const HEADER_REGEXP = /^snippet ?(?:`([^`]+)`|(\S+))?(?: "([^"]+)")?(?: ([AMiwb]*))?/;
+const GENERATED_SOURCE = 'hsnips-generated.js';
 
-function parseSnippetHeader(header: string): IHSnippetHeader {
-  let match = HEADER_REGEXP.exec(header);
-  if (!match) throw new Error('Invalid snippet header');
+interface SourceLine {
+  text: string;
+  line: number;
+}
+
+export class SnippetParseError extends Error {
+  constructor(error: unknown, readonly line: number) {
+    super(error instanceof Error ? error.message : String(error));
+    this.name = 'SnippetParseError';
+  }
+}
+
+function parseSnippetHeader(header: SourceLine): IHSnippetHeader {
+  let match = HEADER_REGEXP.exec(header.text);
+  if (!match) throw new SnippetParseError('Invalid snippet header', header.line);
 
   let trigger: string | RegExp = match[2];
   if (match[1]) {
     // The trigger must end at the cursor, even if a pattern has alternatives or uses
     // multiline line anchors. A trailing $ alone also matches earlier line endings.
-    trigger = new RegExp('(?:' + match[1] + ')(?![\\s\\S])', 'm');
+    try {
+      trigger = new RegExp('(?:' + match[1] + ')(?![\\s\\S])', 'm');
+    } catch (error) {
+      throw new SnippetParseError(error, header.line);
+    }
   }
 
   return {
@@ -24,15 +42,44 @@ function parseSnippetHeader(header: string): IHSnippetHeader {
 }
 
 interface IHSnippetInfo {
-  body: string;
+  body: SourceLine[];
   initialTabstops: string[];
-  contextFilter?: string;
+  contextFilter?: SourceLine;
   header: IHSnippetHeader;
 }
 
 interface IHSnippetParseResult {
   contextFilter?: ContextFilter;
   generatorFunction: GeneratorFunction;
+}
+
+function sourceLine(error: unknown, script: SourceLine[], offset: number) {
+  const location = error instanceof Error && error.stack?.split(`${GENERATED_SOURCE}:`)[1];
+  const index = location ? Number.parseInt(location, 10) - offset - 1 : -1;
+  return script[index]?.line ?? 1;
+}
+
+function evaluateScript(script: SourceLine[]): IHSnippetParseResult[] {
+  const code = script.map(({ text }) => text).join('\n');
+  let factory: (resolveModule: typeof require) => IHSnippetParseResult[];
+  try {
+    factory = new Function('require', `${code}\n//# sourceURL=${GENERATED_SOURCE}`) as typeof factory;
+  } catch (error) {
+    // Function omits syntax error locations. Ask V8 for the generated line without running it again.
+    try {
+      compileFunction(code, ['require'], { filename: GENERATED_SOURCE });
+    } catch (locatedError) {
+      throw new SnippetParseError(error, sourceLine(locatedError, script, 0));
+    }
+    throw new SnippetParseError(error, 1);
+  }
+
+  try {
+    return factory(require);
+  } catch (error) {
+    // Function wraps the body in a two-line preamble.
+    throw new SnippetParseError(error, sourceLine(error, script, 2));
+  }
 }
 
 // First replacement handles backslash characters, as the string will be inserted using vscode's
@@ -42,46 +89,50 @@ function escapeString(string: string) {
   return string.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 }
 
-function parseSnippet(headerLine: string, lines: string[]): IHSnippetInfo {
+function parseSnippet(headerLine: SourceLine, lines: SourceLine[]): IHSnippetInfo {
   let header = parseSnippetHeader(headerLine);
 
-  let script = [`(t, m, w, path, snip) => {`];
-  script.push(`let rv = "";`);
-  script.push(`let _result = [];`);
-  script.push(`let _blockResults = [];`);
+  const script: SourceLine[] = [];
+  const emit = (text: string, line = headerLine.line) => script.push({ text, line });
+  emit(`generatorFunction: (t, m, w, path, snip) => {`);
+  emit(`let rv = "";`);
+  emit(`let _result = [];`);
+  emit(`let _blockResults = [];`);
 
   let isCode = false;
   let hasCode = false;
   const staticParts: string[] = [];
+  let lastLine = headerLine.line;
 
   while (lines.length > 0) {
-    let line = lines.shift() as string;
+    const { text, line } = lines.shift()!;
+    lastLine = line;
 
     if (isCode) {
-      if (!line.includes(CODE_DELIMITER)) {
-        script.push(line.trim());
+      if (!text.includes(CODE_DELIMITER)) {
+        emit(text.trim(), line);
       } else {
-        let [code, ...rest] = line.split(CODE_DELIMITER_REGEX);
-        script.push(code.trim());
-        lines.unshift(rest.join(CODE_DELIMITER));
-        script.push(`_result.push({block: _blockResults.length});`);
-        script.push(`_blockResults.push(String(rv));`);
+        let [code, ...rest] = text.split(CODE_DELIMITER_REGEX);
+        emit(code.trim(), line);
+        lines.unshift({ text: rest.join(CODE_DELIMITER), line });
+        emit(`_result.push({block: _blockResults.length});`, line);
+        emit(`_blockResults.push(String(rv));`, line);
         isCode = false;
       }
     } else {
-      if (line.startsWith('endsnippet')) {
+      if (text.startsWith('endsnippet')) {
         break;
-      } else if (!line.includes(CODE_DELIMITER)) {
-        staticParts.push(line, '\n');
-        script.push(`_result.push("${escapeString(line)}");`);
-        script.push(`_result.push("\\n");`);
-      } else if (isCode == false) {
-        let [text, ...rest] = line.split(CODE_DELIMITER_REGEX);
-        staticParts.push(text);
+      } else if (!text.includes(CODE_DELIMITER)) {
+        staticParts.push(text, '\n');
+        emit(`_result.push("${escapeString(text)}");`, line);
+        emit(`_result.push("\\n");`, line);
+      } else {
+        let [literal, ...rest] = text.split(CODE_DELIMITER_REGEX);
+        staticParts.push(literal);
         hasCode = true;
-        script.push(`_result.push("${escapeString(text)}");`);
-        script.push(`rv = "";`);
-        lines.unshift(rest.join(CODE_DELIMITER));
+        emit(`_result.push("${escapeString(literal)}");`, line);
+        emit(`rv = "";`, line);
+        lines.unshift({ text: rest.join(CODE_DELIMITER), line });
         isCode = true;
       }
     }
@@ -89,11 +140,11 @@ function parseSnippet(headerLine: string, lines: string[]): IHSnippetInfo {
 
   // Remove extra newline at the end.
   script.pop();
-  script.push(`return [_result, _blockResults];`);
-  script.push(`}`);
+  emit(`return [_result, _blockResults];`, lastLine);
+  emit(`}`, lastLine);
 
   return {
-    body: script.join('\n'),
+    body: script,
     header,
     initialTabstops: hasCode ? getInitialTabstopContents(staticParts.join('')) : [],
   };
@@ -103,33 +154,36 @@ function parseSnippet(headerLine: string, lines: string[]): IHSnippetInfo {
 // transformed into a local function inside this and the list of all snippet functions is returned
 // so we can build the approppriate HSnippet objects.
 export function parse(content: string): HSnippet[] {
-  let lines = content.split(/\r?\n/);
+  const lines = content.split(/\r?\n/).map((text, index) => ({ text, line: index + 1 }));
+  const lastLine = lines.length;
 
-  let snippetInfos = [];
-  let script = [];
+  const snippetInfos: IHSnippetInfo[] = [];
+  const script: SourceLine[] = [];
   let isCode = false;
   let priority = 0;
-  let context = undefined;
+  let context: SourceLine | undefined;
 
   while (lines.length > 0) {
-    let line = lines.shift() as string;
+    const source = lines.shift()!;
+    const { text, line } = source;
 
     if (isCode) {
-      if (line.startsWith('endglobal')) {
+      if (text.startsWith('endglobal')) {
         isCode = false;
       } else {
-        script.push(line);
+        script.push(source);
       }
-    } else if (line.startsWith('#')) {
+    } else if (text.startsWith('#')) {
       continue;
-    } else if (line.startsWith('global')) {
+    } else if (text.startsWith('global')) {
       isCode = true;
-    } else if (line.startsWith('priority ')) {
-      priority = Number(line.substring('priority '.length).trim()) || 0;
-    } else if (line.startsWith('context ')) {
-      context = line.substring('context '.length).trim() || undefined;
-    } else if (line.match(HEADER_REGEXP)) {
-      let info = parseSnippet(line, lines);
+    } else if (text.startsWith('priority ')) {
+      priority = Number(text.substring('priority '.length).trim()) || 0;
+    } else if (text.startsWith('context ')) {
+      const expression = text.substring('context '.length).trim();
+      context = expression ? { text: expression, line } : undefined;
+    } else if (text.match(HEADER_REGEXP)) {
+      let info = parseSnippet(source, lines);
       info.header.priority = priority;
       info.contextFilter = context;
       snippetInfos.push(info);
@@ -139,20 +193,22 @@ export function parse(content: string): HSnippet[] {
     }
   }
 
-  script.push(`return [`);
+  script.push({ text: `return [`, line: lastLine });
   for (let snippet of snippetInfos) {
-    script.push('{');
+    const line = snippet.body[0].line;
+    script.push({ text: '{', line });
     if (snippet.contextFilter) {
-      script.push(`contextFilter: (context) => (${snippet.contextFilter}),`);
+      script.push({
+        text: `contextFilter: (context) => (${snippet.contextFilter.text}),`,
+        line: snippet.contextFilter.line,
+      });
     }
-    script.push(`generatorFunction: ${snippet.body}`);
-    script.push('},');
+    for (const statement of snippet.body) script.push(statement);
+    script.push({ text: '},', line });
   }
-  script.push(`]`);
+  script.push({ text: ']', line: lastLine });
 
-  // for some reason, `require` is not defined inside the snippet code blocks,
-  // so we're going to bind the it onto the function
-  let generators = new Function('require', script.join('\n'))(require) as IHSnippetParseResult[];
+  const generators = evaluateScript(script);
   return snippetInfos.map(
     (s, i) => new HSnippet(s.header, generators[i].generatorFunction, generators[i].contextFilter, s.initialTabstops)
   );
