@@ -3,6 +3,7 @@ import { DynamicRange, GrowthType, IChangeInfo } from './dynamicRange';
 import { applyOffset, getWorkspaceUri } from './utils';
 import { HSnippet, GeneratorResult } from './hsnippet';
 import { HSnippetUtils } from './hsnippetUtils';
+import { getSnippetLayout } from './snippetLayout';
 
 enum HSnippetPartType {
   Placeholder,
@@ -15,6 +16,7 @@ class HSnippetPart {
   content: string;
   id?: number;
   updates: IChangeInfo[];
+  pendingText?: string;
 
   constructor(type: HSnippetPartType, range: DynamicRange, content: string, id?: number) {
     this.type = type;
@@ -39,8 +41,8 @@ export class HSnippetInstance {
   placeholderIds: number[];
   selectedPlaceholder: number;
   parts: HSnippetPart[];
-  blockParts: HSnippetPart[];
-  blockChanged: boolean;
+  blockParts = new Map<number, HSnippetPart>();
+  private placeholdersChanged = false;
   snippetString: vscode.SnippetString;
 
   constructor(
@@ -54,69 +56,37 @@ export class HSnippetInstance {
     this.matchGroups = matchGroups;
     this.selectedPlaceholder = 0;
     this.placeholderIds = [];
-    this.blockChanged = false;
-
-    let generatorResult = this.runCodeBlocks(true);
-
-    // For a lack of creativity, I'm referring to the parts of the array that are returned by the
-    // snippet function as 'sections', and the result of the interpolated javascript in the snippets
-    // are referred to as 'blocks', as in code blocks.
-    let [sections, blocks] = generatorResult;
-
-    this.parts = [];
-    this.blockParts = [];
-
-    let start = position;
-    let snippetString = '';
+    const { template, text, parts } = getSnippetLayout(this.runCodeBlocks(true, [...type.initialTabstops]));
     const indentLevel = editor.document.lineAt(position.line).firstNonWhitespaceCharacterIndex;
-
-    for (let section of sections) {
-      let rawSection = section;
-
-      if (typeof rawSection != 'string') {
-        let block = blocks[rawSection.block];
-        let endPosition = applyOffset(position, block, indentLevel);
-        let range = new DynamicRange(position, endPosition);
-
-        let part = new HSnippetPart(HSnippetPartType.Block, range, block);
-        this.parts.push(part);
-        this.blockParts.push(part);
-
-        snippetString += block;
-        position = endPosition;
-        continue;
-      }
-
-      snippetString += rawSection;
-
-      // TODO: Handle snippets with default content in a placeholder.
-      let PLACEHOLDER_REGEX = /\$(\d+)|\$\{(\d+)\}/;
-      let match;
-      while ((match = PLACEHOLDER_REGEX.exec(rawSection))) {
-        let text = rawSection.substring(0, match.index);
-        position = applyOffset(position, text, indentLevel);
-        let range = new DynamicRange(position, position);
-
-        let placeholderId = Number(match[1] || match[2]);
-        if (!this.placeholderIds.includes(placeholderId)) this.placeholderIds.push(placeholderId);
-        this.parts.push(new HSnippetPart(HSnippetPartType.Placeholder, range, '', placeholderId));
-
-        rawSection = rawSection.substring(match.index + match[0].length);
-      }
-
-      position = applyOffset(position, rawSection, indentLevel);
+    const offsets = new Set([text.length, ...parts.flatMap((part) => [part.start, part.end])]);
+    const positions = new Map<number, vscode.Position>();
+    const start = position;
+    let previous = 0;
+    for (const offset of [...offsets].sort((a, b) => a - b)) {
+      position = applyOffset(position, text.slice(previous, offset), indentLevel);
+      positions.set(offset, position);
+      previous = offset;
     }
+    this.parts = parts.map(({ start, end, tabstop, block }) => {
+      const range = new DynamicRange(positions.get(start)!, positions.get(end)!);
+      const content = text.slice(start, end);
+      if (block !== undefined) {
+        const part = new HSnippetPart(HSnippetPartType.Block, range, content);
+        this.blockParts.set(block, part);
+        return part;
+      }
+      if (tabstop && !this.placeholderIds.includes(tabstop)) this.placeholderIds.push(tabstop);
+      return new HSnippetPart(HSnippetPartType.Placeholder, range, content, tabstop);
+    });
+    this.snippetString = new vscode.SnippetString(template);
+    this.range = new DynamicRange(start, positions.get(text.length)!);
 
-    this.snippetString = new vscode.SnippetString(snippetString);
-    this.range = new DynamicRange(start, position);
-
-    this.placeholderIds.sort();
-    if (this.placeholderIds[0] == 0) this.placeholderIds.shift();
+    this.placeholderIds.sort((a, b) => a - b);
     this.placeholderIds.push(0);
     this.selectedPlaceholder = this.placeholderIds[0];
   }
 
-  runCodeBlocks(stripDollars = true, placeholderContents?: string[]) {
+  runCodeBlocks(inserting: boolean, placeholderContents: string[]) {
     let generatorResult: GeneratorResult = [[], []];
     let hsnippetUtils = new HSnippetUtils();
 
@@ -124,11 +94,10 @@ export class HSnippetInstance {
     // the block with the error message.
     try {
       generatorResult = this.type.generator(
-        new Proxy(placeholderContents || [], {
-          get(target, key) {
-            let index = Number(key);
-            if (target[index]) return target[index];
-            else return '';
+        new Proxy(placeholderContents, {
+          get(target, key, receiver) {
+            if (typeof key === 'string' && /^\d+$/.test(key)) return target[Number(key)] ?? '';
+            return Reflect.get(target, key, receiver);
           },
         }),
         this.matchGroups,
@@ -145,11 +114,11 @@ export class HSnippetInstance {
     }
 
     generatorResult[1] = generatorResult[1].map((block) => {
-      if (stripDollars) {
+      if (inserting) {
         block = block.replace(/\$/g, '\\$');
       }
 
-      block = HSnippetUtils.format(block, hsnippetUtils);
+      block = HSnippetUtils.format(block, hsnippetUtils, inserting);
 
       return block;
     });
@@ -169,6 +138,15 @@ export class HSnippetInstance {
     return this.selectedPlaceholder != undefined && this.selectedPlaceholder != 0;
   }
 
+  selectPlaceholder(selections: readonly vscode.Selection[]) {
+    const selected = this.parts.filter((part) =>
+      part.type === HSnippetPartType.Placeholder && selections.some((selection) => part.range.contains(selection))
+    );
+    if (!selected.some((part) => part.id === this.selectedPlaceholder) && selected[0]?.id !== undefined) {
+      this.selectedPlaceholder = selected[0].id;
+    }
+  }
+
   debugLog() {
     let parts = this.parts;
     for (let i = 0; i < parts.length; i++) {
@@ -181,87 +159,67 @@ export class HSnippetInstance {
     }
   }
 
-  // Updates the location of all the placeholder blocks and code blocks, and if any change happened
-  // to the placeholder blocks then run the generator function again with the updated values so the
-  // code blocks are updated.
+  // Track ranges for both the current snippet and its ancestors. A child snippet's
+  // edit is also an edit to the active placeholder of its parent.
   update(changes: readonly vscode.TextDocumentContentChangeEvent[]) {
-    let ordChanges = [...changes];
-    ordChanges.sort((a, b) => {
-      if (a.range.end.isBefore(b.range.end)) return -1;
-      else if (a.range.end.isEqual(b.range.end)) return 0;
-      else return 1;
-    });
-
-    let changedPlaceholders = [];
-    let currentPart = 0;
-
-    // Expand ranges from left to right, preserving relative part positions.
-    for (let change of ordChanges) {
-      if (!change) continue;
-
-      let part = this.parts[currentPart];
-
-      while (currentPart < this.parts.length) {
-        if (part.range.range.end.isAfterOrEqual(change.range.end)) {
-          break;
-        }
-
-        currentPart++;
-        part = this.parts[currentPart];
+    const snippetUpdates: IChangeInfo[] = [];
+    for (const change of changes) {
+      const blockIndex = this.parts.findIndex((part) =>
+        part.pendingText === change.text &&
+        part.range.range.start.isEqual(change.range.start) && part.range.range.end.isEqual(change.range.end)
+      );
+      const ownerIndex = blockIndex >= 0 ? blockIndex : this.parts.findIndex((part) =>
+        part.type === HSnippetPartType.Placeholder &&
+        part.id === this.selectedPlaceholder && part.range.contains(change.range)
+      );
+      const owner = this.parts[ownerIndex];
+      if (blockIndex >= 0) {
+        owner.content = change.text;
+        owner.pendingText = undefined;
       }
-
-      if (currentPart >= this.parts.length) break;
-
-      while (part.range.contains(change.range)) {
-        if (
-          (part.type == HSnippetPartType.Placeholder &&
-            part.id == this.selectedPlaceholder &&
-            !this.blockChanged) ||
-          (part.type == HSnippetPartType.Block && this.blockChanged && part.content == change.text)
-        ) {
-          if (part.type == HSnippetPartType.Placeholder) changedPlaceholders.push(part);
-          part.updates.push({ change, growth: GrowthType.Grow });
-          currentPart++;
-          part = this.parts[currentPart];
-          break;
-        }
-
-        currentPart++;
-        part = this.parts[currentPart];
-      }
-
-      for (let i = currentPart; i < this.parts.length; i++) {
-        this.parts[i].updates.push({ change, growth: GrowthType.FixRight });
-      }
+      const growth = owner ? GrowthType.Grow :
+        (this.range.range.start.isAfterOrEqual(change.range.end) ? GrowthType.FixRight : GrowthType.FixLeft);
+      snippetUpdates.push({ change, growth });
+      this.parts.forEach((part, index) => {
+        const enclosing = owner && part.type === HSnippetPartType.Placeholder &&
+          part.range.contains(owner.range.range) &&
+          !(part.range.range.start.isEqual(owner.range.range.start) &&
+            part.range.range.end.isEqual(owner.range.range.end));
+        const grows = index === ownerIndex || enclosing;
+        if (grows && part.type === HSnippetPartType.Placeholder) this.placeholdersChanged = true;
+        part.updates.push({
+          change,
+          growth: grows ? GrowthType.Grow
+            : (owner ? index < ownerIndex : !part.range.range.end.isAfter(change.range.start))
+              ? GrowthType.FixLeft
+              : GrowthType.FixRight,
+        });
+      });
     }
-
-    this.range.update(ordChanges.map((c) => ({ change: c, growth: GrowthType.Grow })));
+    this.range.update(snippetUpdates);
     this.parts.forEach((p) => p.updateRange());
+  }
 
-    if (this.blockChanged) this.blockChanged = false;
-    if (!changedPlaceholders.length || !this.blockParts.length) return;
-
-    changedPlaceholders.forEach((p) => (p.content = this.editor.document.getText(p.range.range)));
-    let placeholderContents = this.parts
+  getBlockEdits(): { range: vscode.Range; text: string }[] {
+    if (!this.placeholdersChanged || !this.blockParts.size) return [];
+    this.placeholdersChanged = false;
+    const placeholderContents = this.parts
       .filter((p) => p.type == HSnippetPartType.Placeholder)
-      .map((p) => p.content);
-
-    let blocks = this.runCodeBlocks(false, placeholderContents)[1];
-
-    const replacements: { part: HSnippetPart; content: string }[] = [];
-    for (let i = 0; i < blocks.length; i++) {
-      const part = this.blockParts[i];
-      if (blocks[i] !== part.content) replacements.push({ part, content: blocks[i] });
+      .map((p) => this.editor.document.getText(p.range.range));
+    const blocks = this.runCodeBlocks(false, placeholderContents)[1];
+    const edits = [];
+    for (const [index, part] of this.blockParts) {
+      const text = blocks[index];
+      if (text === undefined || part.content === text) continue;
+      part.pendingText = text;
+      edits.push({ range: part.range.range, text });
     }
-    if (!replacements.length) return;
+    return edits;
+  }
 
-    this.blockChanged = true;
-    this.editor.edit((edit) => {
-      for (const { part, content } of replacements) {
-        edit.replace(part.range.range, content);
-      }
-    });
-
-    for (const { part, content } of replacements) part.content = content;
+  finishBlockEdits() {
+    for (const part of this.blockParts.values()) {
+      part.pendingText = undefined;
+    }
   }
 }

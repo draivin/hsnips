@@ -65,18 +65,29 @@
                 "category": "HyperSnips",
                 "command": "hsnips.reloadSnippets",
                 "title": "Reload Snippets"
+            },
+            {
+                "category": "HyperSnips",
+                "command": "hsnips.expandOrTab",
+                "title": "Expand Snippet or Tab"
             }
         ],
         "keybindings": [
             {
                 "key": "tab",
-                "command": "hsnips.nextPlaceholder",
-                "when": "editorTextFocus && hasNextTabstop && inSnippetMode && !suggestWidgetVisible"
+                "command": "hsnips.expandOrTab",
+                "args": true,
+                "when": "editorTextFocus && hasNextTabstop && inSnippetMode && !editorReadonly && !editorTabMovesFocus && !suggestWidgetVisible && !inlineSuggestionVisible && !inlineEditIsVisible"
+            },
+            {
+                "key": "tab",
+                "command": "hsnips.expandOrTab",
+                "when": "hsnips.hasSnippets && editorTextFocus && !inSnippetMode && !editorReadonly && !editorTabMovesFocus && !editorHasSelection && !editorHasMultipleSelections && !suggestWidgetVisible && !inlineSuggestionVisible && !inlineEditIsVisible && !hasOtherSuggestions && !hasSnippetCompletions && !config.emmet.triggerExpansionOnTab"
             },
             {
                 "key": "shift+tab",
                 "command": "hsnips.prevPlaceholder",
-                "when": "editorTextFocus && hasPrevTabstop && inSnippetMode && !suggestWidgetVisible"
+                "when": "editorTextFocus && hasPrevTabstop && inSnippetMode && !editorReadonly && !editorTabMovesFocus && !suggestWidgetVisible"
             },
             {
                 "key": "escape",
@@ -125,6 +136,7 @@
         "typescript": "5.9.3"
     },
     "dependencies": {
+        "@qualified/vscode-snippet-parser": "0.1.0",
         "open-file-explorer": "^1.0.2"
     },
     "extensionDependencies": [

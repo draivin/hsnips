@@ -56,7 +56,7 @@ function type(editor, text, position = cursor(editor.document)) {
 }
 
 function fixture(file) {
-  return fs.readFileSync(path.join(__dirname, 'expansions', file), 'utf8').trimEnd();
+  return fs.readFileSync(path.join(__dirname, 'expansions', file), 'utf8').replace(/\r\n/g, '\n').trimEnd();
 }
 
 test('literal suggestions respect ordinary, in-word, word-boundary and line-start triggers', () => {
@@ -111,6 +111,35 @@ test('manual regex triggers retain capture groups and multiline replacement rang
 
   host.multiLineContext = 0;
   assert.deepEqual(getCompletions(multi, cursor(multi), defs), []);
+});
+
+test('Tab requires a complete trigger ending at the cursor', () => {
+  const defs = parse([
+    snippet('alpha', 'literal'),
+    snippet('`(\\S*)\\.log`', 'postfix'),
+    snippet('`first|second$`', 'multiline', 'M'),
+  ].join('\n'));
+  for (const text of ['alp', 'first extra', 'first\nunrelated']) {
+    const doc = new Document(text);
+    assert.equal(getCompletions(doc, cursor(doc), defs, 'tab'), undefined);
+  }
+  const doc = new Document('first\nvalue.log');
+  const match = getCompletions(doc, cursor(doc), defs, 'tab');
+  assert.deepEqual(match.groups, ['value.log', 'value']);
+  assert.deepEqual(match.range, new Range(1, 0, 1, 9));
+});
+
+test('line-start restrictions combine with word-boundary triggers', async () => {
+  start({ 'latex.hsnips': snippet('go', 'expanded', 'Abw') });
+  const midLine = host.editor('text g');
+  await type(midLine, 'o');
+  assert.equal(midLine.document.text, 'text go');
+  const afterPunctuation = host.editor('.g');
+  await type(afterPunctuation, 'o');
+  assert.equal(afterPunctuation.document.text, '.go');
+  const indented = host.editor('  g');
+  await type(indented, 'o');
+  assert.equal(indented.document.text, '  expanded');
 });
 
 test('context filters share one scope lookup and a missing grammar leaves unscoped suggestions available', () => {

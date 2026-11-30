@@ -67,14 +67,15 @@ export function getCompletions(
   document: vscode.TextDocument,
   position: vscode.Position,
   snippets: HSnippet[],
-  automaticOnly: true
+  mode: 'automatic' | 'tab'
 ): CompletionInfo | undefined;
 export function getCompletions(
   document: vscode.TextDocument,
   position: vscode.Position,
   snippets: HSnippet[],
-  automaticOnly = false
+  mode: 'suggest' | 'automatic' | 'tab' = 'suggest'
 ): CompletionInfo[] | CompletionInfo | undefined {
+  const exactOnly = mode !== 'suggest';
   const line = document.getText(lineRange(0, position));
   // Walk backwards so a long token earlier on the line is never rescanned.
   let contextStart = line.length;
@@ -85,7 +86,7 @@ export function getCompletions(
   let wordContext: string | undefined;
   let longContext: string | undefined;
   let snippetContext: ContextInfo | null | undefined;
-  const completions: CompletionInfo[] | undefined = automaticOnly ? undefined : [];
+  const completions: CompletionInfo[] | undefined = exactOnly ? undefined : [];
 
   for (const snippet of snippets) {
     if (snippet.contextFilter) {
@@ -108,7 +109,7 @@ export function getCompletions(
       if (snippet.inword) {
         snippetMatches = context.endsWith(snippet.trigger);
         if (snippetMatches) matchingPrefix = snippet.trigger;
-        else if (!automaticOnly) matchingPrefix = matchSuffixPrefix(context, snippet.trigger);
+        else if (!exactOnly) matchingPrefix = matchSuffixPrefix(context, snippet.trigger);
       } else if (snippet.wordboundary) {
         if (wordContext === undefined) {
           const wordRange = document.getWordRangeAtPosition(position);
@@ -116,19 +117,22 @@ export function getCompletions(
         }
         snippetMatches = wordContext == snippet.trigger;
         matchingPrefix = snippet.trigger.startsWith(wordContext) ? wordContext : null;
-      } else if (snippet.beginningofline) {
-        if (isPrecedingContextWhitespace === undefined) {
-          isPrecedingContextWhitespace = /^\s*$/.test(line.slice(0, contextStart));
-        }
-        snippetMatches = context.endsWith(snippet.trigger) && isPrecedingContextWhitespace;
-        matchingPrefix =
-          snippet.trigger.startsWith(context) && isPrecedingContextWhitespace ? context : null;
       } else {
         snippetMatches = context == snippet.trigger;
         matchingPrefix = snippet.trigger.startsWith(context) ? context : null;
       }
 
-      if (matchingPrefix && (!automaticOnly || snippetMatches)) {
+      if (snippet.beginningofline && (snippetMatches || matchingPrefix)) {
+        if (isPrecedingContextWhitespace === undefined) {
+          isPrecedingContextWhitespace = /^\s*$/.test(line.slice(0, contextStart));
+        }
+        if (!isPrecedingContextWhitespace || (matchingPrefix ?? snippet.trigger) !== context) {
+          snippetMatches = false;
+          matchingPrefix = null;
+        }
+      }
+
+      if (matchingPrefix && (!exactOnly || snippetMatches)) {
         snippetRange = new vscode.Range(position.translate(0, -matchingPrefix.length), position);
         prefixMatches = true;
       }
@@ -156,7 +160,8 @@ export function getCompletions(
 
       let match = snippet.regexp.exec(regexContext);
       if (match) {
-        let charOffset = match.index - regexContext.lastIndexOf('\n', match.index) - 1;
+        const previousLineBreak = match.index === 0 ? -1 : regexContext.lastIndexOf('\n', match.index - 1);
+        let charOffset = match.index - previousLineBreak - 1;
         let lineOffset = match[0].split('\n').length - 1;
 
         snippetRange = new vscode.Range(
@@ -170,11 +175,12 @@ export function getCompletions(
       }
     }
 
-    const expandsAutomatically = snippet.automatic && snippetMatches;
-    if (!expandsAutomatically && (!completions || !prefixMatches)) continue;
+    const shouldExpand =
+      snippetMatches && (mode === 'tab' ? !snippetRange.isEmpty : snippet.automatic);
+    if (!shouldExpand && (!completions || !prefixMatches)) continue;
 
     const completion = new CompletionInfo(snippet, label, snippetRange, matchGroups);
-    if (expandsAutomatically) return completion;
+    if (shouldExpand) return completion;
     completions?.push(completion);
   }
 

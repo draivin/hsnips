@@ -1,4 +1,5 @@
 import { HSnippet, IHSnippetHeader, GeneratorFunction, ContextFilter } from './hsnippet';
+import { getInitialTabstopContents } from './snippetLayout';
 
 const CODE_DELIMITER = '``';
 const CODE_DELIMITER_REGEX = /``(?!`)/;
@@ -10,8 +11,9 @@ function parseSnippetHeader(header: string): IHSnippetHeader {
 
   let trigger: string | RegExp = match[2];
   if (match[1]) {
-    if (!match[1].endsWith('$')) match[1] += '$';
-    trigger = new RegExp(match[1], 'm');
+    // The trigger must end at the cursor, even if a pattern has alternatives or uses
+    // multiline line anchors. A trailing $ alone also matches earlier line endings.
+    trigger = new RegExp('(?:' + match[1] + ')(?![\\s\\S])', 'm');
   }
 
   return {
@@ -23,6 +25,7 @@ function parseSnippetHeader(header: string): IHSnippetHeader {
 
 interface IHSnippetInfo {
   body: string;
+  initialTabstops: string[];
   contextFilter?: string;
   header: IHSnippetHeader;
 }
@@ -48,6 +51,8 @@ function parseSnippet(headerLine: string, lines: string[]): IHSnippetInfo {
   script.push(`let _blockResults = [];`);
 
   let isCode = false;
+  let hasCode = false;
+  const staticParts: string[] = [];
 
   while (lines.length > 0) {
     let line = lines.shift() as string;
@@ -67,10 +72,13 @@ function parseSnippet(headerLine: string, lines: string[]): IHSnippetInfo {
       if (line.startsWith('endsnippet')) {
         break;
       } else if (!line.includes(CODE_DELIMITER)) {
+        staticParts.push(line, '\n');
         script.push(`_result.push("${escapeString(line)}");`);
         script.push(`_result.push("\\n");`);
       } else if (isCode == false) {
         let [text, ...rest] = line.split(CODE_DELIMITER_REGEX);
+        staticParts.push(text);
+        hasCode = true;
         script.push(`_result.push("${escapeString(text)}");`);
         script.push(`rv = "";`);
         lines.unshift(rest.join(CODE_DELIMITER));
@@ -84,7 +92,11 @@ function parseSnippet(headerLine: string, lines: string[]): IHSnippetInfo {
   script.push(`return [_result, _blockResults];`);
   script.push(`}`);
 
-  return { body: script.join('\n'), header };
+  return {
+    body: script.join('\n'),
+    header,
+    initialTabstops: hasCode ? getInitialTabstopContents(staticParts.join('')) : [],
+  };
 }
 
 // Transforms an hsnips file into a single function where the global context lives, every snippet is
@@ -142,6 +154,6 @@ export function parse(content: string): HSnippet[] {
   // so we're going to bind the it onto the function
   let generators = new Function('require', script.join('\n'))(require) as IHSnippetParseResult[];
   return snippetInfos.map(
-    (s, i) => new HSnippet(s.header, generators[i].generatorFunction, generators[i].contextFilter)
+    (s, i) => new HSnippet(s.header, generators[i].generatorFunction, generators[i].contextFilter, s.initialTabstops)
   );
 }

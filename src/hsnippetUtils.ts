@@ -8,7 +8,7 @@ function makeId(length: number) {
 }
 
 export class HSnippetUtils {
-  private placeholders: [string, string][];
+  private placeholders: [string, string, string][];
 
   constructor() {
     this.placeholders = [];
@@ -23,14 +23,15 @@ export class HSnippetUtils {
     } else {
       text = `$${tabstop}`;
     }
-    this.placeholders.push([id, text]);
+    this.placeholders.push([id, text, placeholder ?? '']);
 
     return id;
   }
 
-  static format(value: string, utils: HSnippetUtils) {
-    for (let [id, text] of utils.placeholders) {
-      value = value.replace(new RegExp(`\\[${id.slice(1, -1)}\\]`, 'g'), text);
+  static format(value: string, utils: HSnippetUtils, inserting: boolean) {
+    for (const [id, text, fallback] of utils.placeholders) {
+      // VS Code can add a tab stop when inserting a template. A live block refresh is a text edit.
+      value = value.split(id).join(inserting ? text : fallback);
     }
 
     return value;

@@ -45,8 +45,19 @@ class Range {
     return new Range(start, end);
   }
 
+  get isEmpty() {
+    return this.start.isEqual(this.end);
+  }
+
   contains(other) {
     return !other.start.isBefore(this.start) && !other.end.isAfter(this.end);
+  }
+}
+
+class Selection extends Range {
+  constructor(anchor, active) {
+    super(anchor, active);
+    this.active = active;
   }
 }
 
@@ -54,6 +65,7 @@ class Document {
   constructor(text = '', languageId = 'latex') {
     this.text = text;
     this.languageId = languageId;
+    this.version = 1;
     this.uri = { toString: () => 'file:///test.' + languageId };
     this.textReads = 0;
     this.wordReads = 0;
@@ -69,6 +81,16 @@ class Document {
     let offset = 0;
     for (let i = 0; i < position.line; i++) offset += lines[i].length + 1;
     return offset + Math.min(position.character, this.lineAt(position.line).text.length);
+  }
+
+  positionAt(offset) {
+    const lines = this.text.split('\n');
+    let line = 0;
+    while (line < lines.length - 1 && offset > lines[line].length) {
+      offset -= lines[line].length + 1;
+      line++;
+    }
+    return new Position(line, offset);
   }
 
   getText(range) {
@@ -93,19 +115,27 @@ class Editor {
     this.onChange = onChange;
     this.editCalls = [];
     this.insertions = [];
+    const end = document.positionAt(document.text.length);
+    this.selections = [new Selection(end, end)];
+  }
+
+  get selection() {
+    return this.selections[0];
   }
 
   change(changes) {
-    const ordered = changes.map(({ range, text }) => ({
-      start: this.document.offsetAt(range.start),
-      end: this.document.offsetAt(range.end),
-      text,
-    })).sort((a, b) => b.start - a.start);
+    const recorded = changes.map(({ range, text }) => {
+      const rangeOffset = this.document.offsetAt(range.start);
+      return { range, text, rangeOffset, rangeLength: this.document.offsetAt(range.end) - rangeOffset };
+    });
+    const ordered = [...recorded].sort((a, b) => b.rangeOffset - a.rangeOffset);
 
-    for (const { start, end, text } of ordered) {
-      this.document.text = this.document.text.slice(0, start) + text + this.document.text.slice(end);
+    for (const { rangeOffset, rangeLength, text } of ordered) {
+      this.document.text = this.document.text.slice(0, rangeOffset) + text +
+        this.document.text.slice(rangeOffset + rangeLength);
     }
-    this.onChange({ document: this.document, contentChanges: changes });
+    this.document.version++;
+    this.onChange({ document: this.document, contentChanges: recorded });
   }
 
   edit(apply) {
@@ -159,6 +189,7 @@ function createHost() {
     vscode: {
       Position,
       Range,
+      Selection,
       CompletionItem: class {
         constructor(label) { this.label = label; }
       },
@@ -196,6 +227,7 @@ function createHost() {
       },
       window: {
         activeTextEditor: undefined,
+        onDidChangeActiveTextEditor: ignore,
         onDidChangeVisibleTextEditors: subscribe(visibleEditorListeners),
         onDidChangeTextEditorSelection: ignore,
       },

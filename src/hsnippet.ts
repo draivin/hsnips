@@ -34,7 +34,8 @@ export class HSnippet {
   constructor(
     header: IHSnippetHeader,
     generator: GeneratorFunction,
-    contextFilter?: ContextFilter
+    contextFilter?: ContextFilter,
+    readonly initialTabstops: string[] = []
   ) {
     this.description = header.description;
     this.generator = generator;

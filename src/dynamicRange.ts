@@ -25,31 +25,20 @@ function getRangeDelta(
   let lineDelta =
     textLines.length - (change.range.end.line - change.range.start.line + 1);
   let charDelta = textLines[textLines.length - 1].length - change.range.end.character;
-  if (lineDelta == 0) charDelta += change.range.start.character;
+  if (textLines.length === 1) charDelta += change.range.start.character;
 
-  if (range.start.isAfterOrEqual(change.range.end)) {
+  const endOfReplacement = change.range.end;
+  if (range.start.isAfter(endOfReplacement) ||
+      (range.start.isEqual(endOfReplacement) && (!change.range.isEmpty || growth === GrowthType.FixRight))) {
     deltaStart.lineDelta = lineDelta;
+    if (range.start.line === endOfReplacement.line) deltaStart.characterDelta = charDelta;
   }
 
-  if (range.end.isAfterOrEqual(change.range.end)) {
+  if (range.end.isAfter(endOfReplacement) ||
+      (range.end.isEqual(endOfReplacement) && (!change.range.isEmpty || growth !== GrowthType.FixLeft))) {
     deltaEnd.lineDelta = lineDelta;
+    if (range.end.line === endOfReplacement.line) deltaEnd.characterDelta = charDelta;
   }
-
-  if (change.range.end.line == range.start.line)
-    if (
-      (growth == GrowthType.FixRight && range.start.isEqual(change.range.end)) ||
-      range.start.isAfter(change.range.end)
-    ) {
-      deltaStart.characterDelta = charDelta;
-    }
-
-  if (change.range.end.line == range.end.line)
-    if (
-      (growth != GrowthType.FixLeft && range.end.isEqual(change.range.end)) ||
-      range.end.isAfter(change.range.end)
-    ) {
-      deltaEnd.characterDelta = charDelta;
-    }
 
   return [deltaStart, deltaEnd];
 }

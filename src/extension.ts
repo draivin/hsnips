@@ -12,12 +12,57 @@ import { COMPLETIONS_TRIGGERS } from './consts';
 interface LanguageSnippets {
   all: HSnippet[];
   automatic: HSnippet[];
+  manual: HSnippet[];
 }
 
 const SNIPPETS_BY_LANGUAGE = new Map<string, LanguageSnippets>();
 const SNIPPET_STACK: HSnippetInstance[] = [];
 
 let insertingSnippet = false;
+let refreshingBlocks = false;
+
+function dropEditorSnippets(editor: vscode.TextEditor) {
+  for (let index = SNIPPET_STACK.length - 1; index >= 0; index--) {
+    if (SNIPPET_STACK[index].editor === editor) SNIPPET_STACK.splice(index, 1);
+  }
+}
+
+function getActiveSnippet(editor: vscode.TextEditor) {
+  return SNIPPET_STACK.find((instance) =>
+    instance.editor === editor && instance.range.contains(editor.selection)
+  );
+}
+
+async function refreshSnippetBlocks(editor: vscode.TextEditor) {
+  if (!SNIPPET_STACK.length || insertingSnippet || refreshingBlocks) return;
+  const instances = SNIPPET_STACK.filter((instance) => instance.editor === editor);
+  const edits = instances.flatMap((instance) => instance.getBlockEdits());
+  if (!edits.length) return;
+  refreshingBlocks = true;
+  try {
+    await editor.edit(
+      (edit) => { for (const { range, text } of edits) edit.replace(range, text); },
+      { undoStopBefore: false, undoStopAfter: false }
+    );
+  } finally {
+    for (const instance of instances) instance.finishBlockEdits();
+    refreshingBlocks = false;
+  }
+  // A refreshed block in a child snippet can also change an ancestor's tab stop.
+  await refreshSnippetBlocks(editor);
+}
+
+function getLanguageSnippets(document: vscode.TextDocument) {
+  return SNIPPETS_BY_LANGUAGE.get(document.languageId.toLowerCase()) ?? SNIPPETS_BY_LANGUAGE.get('all');
+}
+
+function updateTabContext(editor = vscode.window.activeTextEditor) {
+  return vscode.commands.executeCommand(
+    'setContext',
+    'hsnips.hasSnippets',
+    !!editor && !!getLanguageSnippets(editor.document)?.manual.length
+  );
+}
 
 async function loadSnippets(context: vscode.ExtensionContext) {
   SNIPPETS_BY_LANGUAGE.clear();
@@ -25,6 +70,7 @@ async function loadSnippets(context: vscode.ExtensionContext) {
 
   const snippetDirInfo = getSnippetDirInfo(context);
   if (snippetDirInfo === null) {
+    updateTabContext();
     return;
   }
 
@@ -58,8 +104,10 @@ async function loadSnippets(context: vscode.ExtensionContext) {
     SNIPPETS_BY_LANGUAGE.set(language, {
       all: snippetList,
       automatic: snippetList.filter((snippet) => snippet.automatic),
+      manual: snippetList.filter((snippet) => !snippet.automatic),
     });
   }
+  updateTabContext();
 }
 
 // This function may be called after a snippet expansion, in which case the original text was
@@ -69,8 +117,10 @@ async function loadSnippets(context: vscode.ExtensionContext) {
 export async function expandSnippet(
   completion: CompletionInfo,
   editor: vscode.TextEditor,
-  snippetExpansion = false
+  snippetExpansion = false,
+  matches = [completion]
 ) {
+  if (insertingSnippet) return false;
   let snippetInstance = new HSnippetInstance(
     completion.snippet,
     editor,
@@ -78,29 +128,77 @@ export async function expandSnippet(
     completion.groups
   );
 
-  let insertionRange: vscode.Range | vscode.Position = completion.range.start;
-
-  // The separate deletion is a workaround for a VsCodeVim bug, where when we trigger a snippet which
-  // has a replacement range, it will go into NORMAL mode, see issues #28 and #36.
-
-  // TODO: Go back to inserting the snippet and removing in a single command once the VsCodeVim bug
-  // is fixed.
-
-  insertingSnippet = true;
-  await editor.edit(
-    (eb) => {
-      eb.delete(snippetExpansion ? completion.completionRange : completion.range);
-    },
-    { undoStopAfter: false, undoStopBefore: !snippetExpansion }
+  const ranges = matches.map((match) => snippetExpansion ? match.completionRange : match.range);
+  const nested = SNIPPET_STACK.some((instance) =>
+    instance.editor === editor && ranges.every((range) => instance.range.contains(range))
   );
+  if (!nested && ranges.length > 1) return false;
+  insertingSnippet = true;
+  try {
+    if (nested && snippetInstance.snippetString.value) {
+      // FIXME: Use TextEditor.insertSnippet once microsoft/vscode#322010 is fixed in supported
+      // versions. The editor action merges its template into the active snippet session.
+      if (vscode.window.activeTextEditor !== editor) return false;
+      const selections = editor.selections;
+      editor.selections = ranges.map((range) => new vscode.Selection(range.start, range.end));
+      const version = editor.document.version;
+      await vscode.commands.executeCommand('editor.action.insertSnippet', {
+        snippet: snippetInstance.snippetString.value,
+      });
+      if (editor.document.version === version) {
+        editor.selections = selections;
+        return false;
+      }
+    } else {
+      // Keep trigger deletion separate for VSCodeVim compatibility. See #28 and #36.
+      const deleted = await editor.edit(
+        (edit) => { for (const range of ranges) edit.delete(range); },
+        { undoStopAfter: false, undoStopBefore: !snippetExpansion }
+      );
+      if (!deleted) return false;
+      if (snippetInstance.snippetString.value) {
+        const inserted = await editor.insertSnippet(snippetInstance.snippetString, completion.range.start, {
+          undoStopAfter: false,
+          undoStopBefore: false,
+        });
+        if (!inserted) return false;
+      }
+    }
 
-  await editor.insertSnippet(snippetInstance.snippetString, insertionRange, {
-    undoStopAfter: false,
-    undoStopBefore: false,
+    if (!nested) dropEditorSnippets(editor);
+    if (snippetInstance.selectedPlaceholder !== 0) SNIPPET_STACK.unshift(snippetInstance);
+    return true;
+  } finally {
+    insertingSnippet = false;
+    void refreshSnippetBlocks(editor);
+  }
+}
+
+function getMatchingCompletions(
+  document: vscode.TextDocument,
+  positions: readonly vscode.Position[],
+  snippets: HSnippet[],
+  mode: 'automatic' | 'tab'
+) {
+  const matches = positions.map((position) => getCompletions(document, position, snippets, mode));
+  const first = matches[0];
+  if (!first) return undefined;
+  // VS Code needs a common template for the selections of a mirrored placeholder.
+  if (!matches.every((match) =>
+    match?.snippet === first.snippet &&
+    match.groups.length === first.groups.length &&
+    match.groups.every((group, index) => group === first.groups[index])
+  )) return undefined;
+  return matches as CompletionInfo[];
+}
+
+function getEditedPositions(document: vscode.TextDocument, changes: readonly vscode.TextDocumentContentChangeEvent[]) {
+  let delta = 0;
+  return [...changes].sort((a, b) => a.rangeOffset - b.rangeOffset).map((change) => {
+    const position = document.positionAt(change.rangeOffset + delta + change.text.length);
+    delta += change.text.length - change.rangeLength;
+    return position;
   });
-
-  if (snippetInstance.selectedPlaceholder != 0) SNIPPET_STACK.unshift(snippetInstance);
-  insertingSnippet = false;
 }
 
 export function activate(context: vscode.ExtensionContext) {
@@ -119,6 +217,7 @@ export function activate(context: vscode.ExtensionContext) {
   }
 
   loadSnippets(context);
+  context.subscriptions.push(vscode.window.onDidChangeActiveTextEditor((editor) => updateTabContext(editor)));
 
   context.subscriptions.push(
     vscode.commands.registerCommand('hsnips.openSnippetsDir', () =>
@@ -153,20 +252,44 @@ export function activate(context: vscode.ExtensionContext) {
   );
 
   context.subscriptions.push(
-    vscode.commands.registerCommand('hsnips.nextPlaceholder', () => {
-      if (SNIPPET_STACK[0] && !SNIPPET_STACK[0].nextPlaceholder()) {
-        SNIPPET_STACK.shift();
+    vscode.commands.registerCommand('hsnips.expandOrTab', async (inSnippet = false) => {
+      const editor = vscode.window.activeTextEditor;
+      if (!editor) return;
+      const snippets = getLanguageSnippets(editor.document);
+      if (snippets?.manual.length && editor.selections.every((selection) => selection.isEmpty)) {
+        const matches = getMatchingCompletions(
+          editor.document, editor.selections.map((selection) => selection.active), snippets.manual, 'tab'
+        );
+        if (matches && (matches.length === 1 || inSnippet) &&
+            await expandSnippet(matches[0], editor, false, matches)) return;
       }
-      vscode.commands.executeCommand('jumpToNextSnippetPlaceholder');
+      if (inSnippet) return vscode.commands.executeCommand('hsnips.nextPlaceholder');
+
+      if (vscode.workspace.getConfiguration('editor', editor.document.uri).get('tabCompletion') === 'on') {
+        const position = editor.selection.active;
+        const word = editor.document.getWordRangeAtPosition(position);
+        if (word?.end.isEqual(position)) return vscode.commands.executeCommand('insertBestCompletion');
+      }
+      return vscode.commands.executeCommand('tab');
+    })
+  );
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand('hsnips.nextPlaceholder', async () => {
+      const editor = vscode.window.activeTextEditor;
+      const active = editor && getActiveSnippet(editor);
+      const root = editor && SNIPPET_STACK.filter((instance) => instance.editor === editor).pop();
+      const finishedRoot = active && !active.nextPlaceholder() && active === root;
+      await vscode.commands.executeCommand('jumpToNextSnippetPlaceholder');
+      if (editor && finishedRoot) dropEditorSnippets(editor);
     })
   );
 
   context.subscriptions.push(
     vscode.commands.registerCommand('hsnips.prevPlaceholder', () => {
-      if (SNIPPET_STACK[0] && !SNIPPET_STACK[0].prevPlaceholder()) {
-        SNIPPET_STACK.shift();
-      }
-      vscode.commands.executeCommand('jumpToPrevSnippetPlaceholder');
+      const editor = vscode.window.activeTextEditor;
+      if (editor) getActiveSnippet(editor)?.prevPlaceholder();
+      return vscode.commands.executeCommand('jumpToPrevSnippetPlaceholder');
     })
   );
 
@@ -192,28 +315,38 @@ export function activate(context: vscode.ExtensionContext) {
     vscode.workspace.onDidChangeTextDocument((e) => {
       if (e.contentChanges.length === 0) return;
 
-      if (SNIPPET_STACK.length && SNIPPET_STACK[0].editor.document == e.document) {
-        SNIPPET_STACK[0].update(e.contentChanges);
+      for (const instance of SNIPPET_STACK) {
+        if (instance.editor.document === e.document) instance.update(e.contentChanges);
       }
 
-      if (insertingSnippet) return;
-
-      let mainChange = e.contentChanges[0];
-
-      // Let's try to detect only events that come from keystrokes.
-      if (mainChange.text.length != 1) return;
-
       const editor = vscode.window.activeTextEditor;
-      if (!editor || editor.document !== e.document) return;
+      if (!editor || editor.document !== e.document || insertingSnippet || refreshingBlocks) return;
 
-      const snippets =
-        SNIPPETS_BY_LANGUAGE.get(e.document.languageId.toLowerCase()) ??
-        SNIPPETS_BY_LANGUAGE.get('all');
-      if (!snippets?.automatic.length) return;
+      const mainChange = e.contentChanges[0];
+      if (e.reason === undefined && mainChange.text.length === 1) {
+        const automatic = getLanguageSnippets(e.document)?.automatic;
+        if (automatic?.length) {
+          const changes = e.contentChanges;
+          if (changes.length === 1 || !getActiveSnippet(editor)) {
+            const position = mainChange.range.start.translate(0, mainChange.text.length);
+            const completion = getCompletions(e.document, position, automatic, 'automatic');
+            if (completion) {
+              void expandSnippet(completion, editor);
+              return;
+            }
+          } else if (changes.every((change) => change.text === mainChange.text)) {
+            const matches = getMatchingCompletions(
+              e.document, getEditedPositions(e.document, changes), automatic, 'automatic'
+            );
+            if (matches) {
+              void expandSnippet(matches[0], editor, false, matches);
+              return;
+            }
+          }
+        }
+      }
 
-      const position = mainChange.range.start.translate(0, mainChange.text.length);
-      const completion = getCompletions(e.document, position, snippets.automatic, true);
-      if (completion) expandSnippet(completion, editor);
+      if (e.reason === undefined) void refreshSnippetBlocks(editor);
     })
   );
 
@@ -226,12 +359,15 @@ export function activate(context: vscode.ExtensionContext) {
 
   context.subscriptions.push(
     vscode.window.onDidChangeTextEditorSelection((e) => {
-      while (SNIPPET_STACK.length) {
-        if (e.selections.some((s) => SNIPPET_STACK[0].range.contains(s))) {
-          break;
-        }
-        SNIPPET_STACK.shift();
+      if (insertingSnippet) return;
+      const instances = SNIPPET_STACK.filter((instance) => instance.editor === e.textEditor);
+      const root = instances[instances.length - 1];
+      if (!root) return;
+      if (!e.selections.some((selection) => root.range.contains(selection))) {
+        dropEditorSnippets(e.textEditor);
+        return;
       }
+      for (const instance of instances) instance.selectPlaceholder(e.selections);
     })
   );
 
@@ -240,8 +376,7 @@ export function activate(context: vscode.ExtensionContext) {
       [{ pattern: '**' }],
       {
         provideCompletionItems(document: vscode.TextDocument, position: vscode.Position) {
-          let snippets = SNIPPETS_BY_LANGUAGE.get(document.languageId.toLowerCase());
-          if (!snippets) snippets = SNIPPETS_BY_LANGUAGE.get('all');
+          const snippets = getLanguageSnippets(document);
           if (!snippets) return;
 
           // When getCompletions returns an array it means no auto-expansion was matched for the
