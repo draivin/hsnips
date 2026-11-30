@@ -194,7 +194,11 @@ function createHost() {
         constructor(label) { this.label = label; }
       },
       SnippetString: class {
-        constructor(value) { this.value = value; }
+        constructor(value = '') { this.value = value; }
+        appendText(value) {
+          this.value += value.replace(/[\\$}]/g, '\\$&');
+          return this;
+        }
       },
       commands: {
         registerCommand,

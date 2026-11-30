@@ -8,6 +8,7 @@ const definitions = [
   'context context.scopes.length === 0',
   'snippet mat "matrix"', 'matrix', 'endsnippet',
   'snippet `(\\S*)\\.log` "postfix"', '``rv = m[1]``', 'endsnippet',
+  'snippet `(\\()([\\S ]+)(\\))\'lr` "literal interpolation" i', '``rv = m[1] + m[2] + m[3]``', 'endsnippet',
   'snippet OO "outer" A', '[$1] [$2] [$3]$0', 'endsnippet',
   'snippet ii "inner" Ai', '<$1>$0', 'endsnippet',
   'snippet nn "manual inner" i', '<$1>$0', 'endsnippet',
@@ -90,6 +91,15 @@ async function run() {
       await expect(postfix, 'prefix value');
       await command('undo');
       await expect(postfix, 'prefix value.log');
+    });
+
+    await check('regex captures retain literal snippet metacharacters', async () => {
+      const literal = String.raw`( \} \\ \$ $1 )`;
+      const editor = await open(literal + "'lr");
+      const end = editor.document.lineAt(0).range.end;
+      editor.selection = new vscode.Selection(end, end);
+      await command('hsnips.expandOrTab');
+      await expect(editor, literal);
     });
 
     await check('Tab without a trigger falls back to indentation', async () => {

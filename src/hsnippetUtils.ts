@@ -1,3 +1,5 @@
+import * as vscode from 'vscode';
+
 function makeId(length: number) {
   let result = '';
   const characters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
@@ -29,6 +31,8 @@ export class HSnippetUtils {
   }
 
   static format(value: string, utils: HSnippetUtils, inserting: boolean) {
+    // Interpolation returns literal text. Expand explicit tab stops after escaping it.
+    if (inserting) value = new vscode.SnippetString().appendText(value).value;
     for (const [id, text, fallback] of utils.placeholders) {
       // VS Code can add a tab stop when inserting a template. A live block refresh is a text edit.
       value = value.split(id).join(inserting ? text : fallback);

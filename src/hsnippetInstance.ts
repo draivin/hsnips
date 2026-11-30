@@ -113,15 +113,9 @@ export class HSnippetInstance {
       }
     }
 
-    generatorResult[1] = generatorResult[1].map((block) => {
-      if (inserting) {
-        block = block.replace(/\$/g, '\\$');
-      }
-
-      block = HSnippetUtils.format(block, hsnippetUtils, inserting);
-
-      return block;
-    });
+    generatorResult[1] = generatorResult[1].map((block) =>
+      HSnippetUtils.format(block, hsnippetUtils, inserting)
+    );
 
     return generatorResult;
   }
