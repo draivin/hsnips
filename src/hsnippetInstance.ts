@@ -239,7 +239,7 @@ export class HSnippetInstance {
     this.parts.forEach((p) => p.updateRange());
 
     if (this.blockChanged) this.blockChanged = false;
-    if (!changedPlaceholders.length) return;
+    if (!changedPlaceholders.length || !this.blockParts.length) return;
 
     changedPlaceholders.forEach((p) => (p.content = this.editor.document.getText(p.range.range)));
     let placeholderContents = this.parts
@@ -248,19 +248,20 @@ export class HSnippetInstance {
 
     let blocks = this.runCodeBlocks(false, placeholderContents)[1];
 
-    this.editor.edit((edit) => {
-      for (let i = 0; i < blocks.length; i++) {
-        let range = this.blockParts[i].range;
-        let oldContent = this.blockParts[i].content;
-        let content = blocks[i];
+    const replacements: { part: HSnippetPart; content: string }[] = [];
+    for (let i = 0; i < blocks.length; i++) {
+      const part = this.blockParts[i];
+      if (blocks[i] !== part.content) replacements.push({ part, content: blocks[i] });
+    }
+    if (!replacements.length) return;
 
-        if (content != oldContent) {
-          edit.replace(range.range, content);
-          this.blockChanged = true;
-        }
+    this.blockChanged = true;
+    this.editor.edit((edit) => {
+      for (const { part, content } of replacements) {
+        edit.replace(part.range.range, content);
       }
     });
 
-    this.blockParts.forEach((b, i) => (b.content = blocks[i]));
+    for (const { part, content } of replacements) part.content = content;
   }
 }

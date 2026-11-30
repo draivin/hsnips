@@ -23,7 +23,7 @@ function getRangeDelta(
 
   let textLines = change.text.split('\n');
   let lineDelta =
-    change.text.split('\n').length - (change.range.end.line - change.range.start.line + 1);
+    textLines.length - (change.range.end.line - change.range.start.line + 1);
   let charDelta = textLines[textLines.length - 1].length - change.range.end.character;
   if (lineDelta == 0) charDelta += change.range.start.character;
 

@@ -9,13 +9,19 @@ import { getOldGlobalSnippetDir, getSnippetDirInfo, SnippetDirType } from './uti
 import { getCompletions, CompletionInfo } from './completion';
 import { COMPLETIONS_TRIGGERS } from './consts';
 
-const SNIPPETS_BY_LANGUAGE: Map<string, HSnippet[]> = new Map();
+interface LanguageSnippets {
+  all: HSnippet[];
+  automatic: HSnippet[];
+}
+
+const SNIPPETS_BY_LANGUAGE = new Map<string, LanguageSnippets>();
 const SNIPPET_STACK: HSnippetInstance[] = [];
 
 let insertingSnippet = false;
 
 async function loadSnippets(context: vscode.ExtensionContext) {
   SNIPPETS_BY_LANGUAGE.clear();
+  const snippetsByLanguage = new Map<string, HSnippet[]>();
 
   const snippetDirInfo = getSnippetDirInfo(context);
   if (snippetDirInfo === null) {
@@ -36,19 +42,23 @@ async function loadSnippets(context: vscode.ExtensionContext) {
 
     let language = path.basename(file, '.hsnips').toLowerCase();
 
-    SNIPPETS_BY_LANGUAGE.set(language, parse(fileData));
+    snippetsByLanguage.set(language, parse(fileData));
   }
 
-  let globalSnippets = SNIPPETS_BY_LANGUAGE.get('all');
+  let globalSnippets = snippetsByLanguage.get('all');
   if (globalSnippets) {
-    for (let [language, snippetList] of SNIPPETS_BY_LANGUAGE.entries()) {
+    for (let [language, snippetList] of snippetsByLanguage) {
       if (language != 'all') snippetList.push(...globalSnippets);
     }
   }
 
   // Sort snippets by descending priority.
-  for (let snippetList of SNIPPETS_BY_LANGUAGE.values()) {
+  for (const [language, snippetList] of snippetsByLanguage) {
     snippetList.sort((a, b) => b.priority - a.priority);
+    SNIPPETS_BY_LANGUAGE.set(language, {
+      all: snippetList,
+      automatic: snippetList.filter((snippet) => snippet.automatic),
+    });
   }
 }
 
@@ -180,37 +190,30 @@ export function activate(context: vscode.ExtensionContext) {
   // Forward all document changes so that the active snippet can update its related blocks.
   context.subscriptions.push(
     vscode.workspace.onDidChangeTextDocument((e) => {
+      if (e.contentChanges.length === 0) return;
+
       if (SNIPPET_STACK.length && SNIPPET_STACK[0].editor.document == e.document) {
         SNIPPET_STACK[0].update(e.contentChanges);
       }
 
       if (insertingSnippet) return;
 
-      if (e.contentChanges.length === 0) return;
-
       let mainChange = e.contentChanges[0];
-
-      if (!mainChange) return;
 
       // Let's try to detect only events that come from keystrokes.
       if (mainChange.text.length != 1) return;
 
-      let snippets = SNIPPETS_BY_LANGUAGE.get(e.document.languageId.toLowerCase());
-      if (!snippets) snippets = SNIPPETS_BY_LANGUAGE.get('all');
-      if (!snippets) return;
+      const editor = vscode.window.activeTextEditor;
+      if (!editor || editor.document !== e.document) return;
 
-      let mainChangePosition = mainChange.range.start.translate(0, mainChange.text.length);
-      let completions = getCompletions(e.document, mainChangePosition, snippets);
+      const snippets =
+        SNIPPETS_BY_LANGUAGE.get(e.document.languageId.toLowerCase()) ??
+        SNIPPETS_BY_LANGUAGE.get('all');
+      if (!snippets?.automatic.length) return;
 
-      // When an automatic completion is matched it is returned as an element, we check for this by
-      // using !isArray, and then expand the snippet.
-      if (completions && !Array.isArray(completions)) {
-        let editor = vscode.window.activeTextEditor;
-        if (editor && e.document == editor.document) {
-          expandSnippet(completions, editor);
-          return;
-        }
-      }
+      const position = mainChange.range.start.translate(0, mainChange.text.length);
+      const completion = getCompletions(e.document, position, snippets.automatic, true);
+      if (completion) expandSnippet(completion, editor);
     })
   );
 
@@ -243,8 +246,8 @@ export function activate(context: vscode.ExtensionContext) {
 
           // When getCompletions returns an array it means no auto-expansion was matched for the
           // current context, in this case show the snippet list to the user.
-          let completions = getCompletions(document, position, snippets);
-          if (completions && Array.isArray(completions)) {
+          let completions = getCompletions(document, position, snippets.all);
+          if (Array.isArray(completions)) {
             return completions.map((c) => c.toCompletionItem());
           }
         },

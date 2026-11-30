@@ -1,6 +1,9 @@
 import * as vscode from 'vscode';
 import { lineRange } from './utils';
-import { HSnippet } from './hsnippet';
+import { ContextInfo, HSnippet } from './hsnippet';
+import { HScopesAPI } from '../types/hscopes';
+
+const WHITESPACE = /\s/;
 
 export class CompletionInfo {
   range: vscode.Range;
@@ -45,45 +48,44 @@ export function getCompletions(
   document: vscode.TextDocument,
   position: vscode.Position,
   snippets: HSnippet[]
+): CompletionInfo[] | CompletionInfo;
+export function getCompletions(
+  document: vscode.TextDocument,
+  position: vscode.Position,
+  snippets: HSnippet[],
+  automaticOnly: true
+): CompletionInfo | undefined;
+export function getCompletions(
+  document: vscode.TextDocument,
+  position: vscode.Position,
+  snippets: HSnippet[],
+  automaticOnly = false
 ): CompletionInfo[] | CompletionInfo | undefined {
-  let line = document.getText(lineRange(0, position));
+  const line = document.getText(lineRange(0, position));
+  // Walk backwards so a long token earlier on the line is never rescanned.
+  let contextStart = line.length;
+  while (contextStart > 0 && !WHITESPACE.test(line[contextStart - 1])) contextStart--;
+  const contextRange = lineRange(contextStart, position);
+  const context = line.slice(contextStart);
+  let isPrecedingContextWhitespace: boolean | undefined;
+  let wordContext: string | undefined;
+  let longContext: string | undefined;
+  let snippetContext: ContextInfo | null | undefined;
+  const completions: CompletionInfo[] | undefined = automaticOnly ? undefined : [];
 
-  // Grab everything until previous whitespace as our matching context.
-  let match = line.match(/\S*$/);
-  let contextRange = lineRange((match as RegExpMatchArray).index || 0, position);
-  let context = document.getText(contextRange);
-  let precedingContextRange = new vscode.Range(
-    position.line,
-    0,
-    position.line,
-    (match as RegExpMatchArray).index || 0
-  );
-  let precedingContext = document.getText(precedingContextRange);
-  let isPrecedingContextWhitespace = precedingContext.match(/^\s*$/) != null;
-
-  let wordRange = document.getWordRangeAtPosition(position) || contextRange;
-  if (wordRange.end != position) {
-    wordRange = new vscode.Range(wordRange.start, position);
-  }
-  let wordContext = document.getText(wordRange);
-
-  let longContext = null;
-
-  let completions = [];
-  let snippetContext = { scopes: [] };
-
-  //FIXME: Plain text scope resolution should be fixed in hscopes.
-  if (document.languageId !== 'plaintext') {
-    snippetContext = {
-      scopes: vscode.extensions
-        .getExtension('draivin.hscopes')!
-        .exports.getScopeAt(document, position).scopes,
-    };
-  }
-
-  for (let snippet of snippets) {
-    if (snippet.contextFilter && !snippet.contextFilter(snippetContext)) {
-      continue;
+  for (const snippet of snippets) {
+    if (snippet.contextFilter) {
+      if (snippetContext === undefined) {
+        // HScopes does not resolve plaintext scopes. For other languages, its grammar may not be ready yet.
+        const scopes =
+          document.languageId === 'plaintext'
+            ? []
+            : vscode.extensions
+                .getExtension<HScopesAPI>('draivin.hscopes')
+                ?.exports?.getScopeAt(document, position)?.scopes;
+        snippetContext = scopes ? { scopes } : null;
+      }
+      if (!snippetContext || !snippet.contextFilter(snippetContext)) continue;
     }
 
     let snippetMatches = false;
@@ -98,13 +100,19 @@ export function getCompletions(
 
       if (snippet.inword) {
         snippetMatches = context.endsWith(snippet.trigger);
-        matchingPrefix = snippetMatches
-          ? snippet.trigger
-          : matchSuffixPrefix(context, snippet.trigger);
+        if (snippetMatches) matchingPrefix = snippet.trigger;
+        else if (!automaticOnly) matchingPrefix = matchSuffixPrefix(context, snippet.trigger);
       } else if (snippet.wordboundary) {
+        if (wordContext === undefined) {
+          const wordRange = document.getWordRangeAtPosition(position);
+          wordContext = wordRange ? line.slice(wordRange.start.character) : context;
+        }
         snippetMatches = wordContext == snippet.trigger;
         matchingPrefix = snippet.trigger.startsWith(wordContext) ? wordContext : null;
       } else if (snippet.beginningofline) {
+        if (isPrecedingContextWhitespace === undefined) {
+          isPrecedingContextWhitespace = /^\s*$/.test(line.slice(0, contextStart));
+        }
         snippetMatches = context.endsWith(snippet.trigger) && isPrecedingContextWhitespace;
         matchingPrefix =
           snippet.trigger.startsWith(context) && isPrecedingContextWhitespace ? context : null;
@@ -113,7 +121,7 @@ export function getCompletions(
         matchingPrefix = snippet.trigger.startsWith(context) ? context : null;
       }
 
-      if (matchingPrefix) {
+      if (matchingPrefix && (!automaticOnly || snippetMatches)) {
         snippetRange = new vscode.Range(position.translate(0, -matchingPrefix.length), position);
         prefixMatches = true;
       }
@@ -121,7 +129,7 @@ export function getCompletions(
       let regexContext = line;
 
       if (snippet.multiline) {
-        if (!longContext) {
+        if (longContext === undefined) {
           let numberPrevLines = vscode.workspace
             .getConfiguration('hsnips')
             .get('multiLineContext') as number;
@@ -155,12 +163,12 @@ export function getCompletions(
       }
     }
 
-    let completion = new CompletionInfo(snippet, label, snippetRange, matchGroups);
-    if (snippet.automatic && snippetMatches) {
-      return completion;
-    } else if (prefixMatches) {
-      completions.push(completion);
-    }
+    const expandsAutomatically = snippet.automatic && snippetMatches;
+    if (!expandsAutomatically && (!completions || !prefixMatches)) continue;
+
+    const completion = new CompletionInfo(snippet, label, snippetRange, matchGroups);
+    if (expandsAutomatically) return completion;
+    completions?.push(completion);
   }
 
   return completions;
