@@ -15,31 +15,27 @@ interface LanguageSnippets {
   manual: HSnippet[];
 }
 
-let snippetsByLanguage = new Map<string, LanguageSnippets>();
-let snippetsByFile = new Map<string, HSnippet[]>();
-const SNIPPET_STACK: HSnippetInstance[] = [];
-
-let insertingSnippet = false;
-let refreshingBlocks = false;
-
-function dropEditorSnippets(editor: vscode.TextEditor) {
-  for (let index = SNIPPET_STACK.length - 1; index >= 0; index--) {
-    if (SNIPPET_STACK[index].editor === editor) SNIPPET_STACK.splice(index, 1);
-  }
+interface EditorSnippetSession {
+  readonly snippets: HSnippetInstance[];
+  inserting: boolean;
+  refreshingBlocks: boolean;
 }
 
+let snippetsByLanguage = new Map<string, LanguageSnippets>();
+let snippetsByFile = new Map<string, HSnippet[]>();
+const sessionsByEditor = new Map<vscode.TextEditor, EditorSnippetSession>();
+
 function getActiveSnippet(editor: vscode.TextEditor) {
-  return SNIPPET_STACK.find((instance) =>
-    instance.editor === editor && instance.range.contains(editor.selection)
-  );
+  return sessionsByEditor.get(editor)?.snippets.find((instance) => instance.range.contains(editor.selection));
 }
 
 async function refreshSnippetBlocks(editor: vscode.TextEditor) {
-  if (!SNIPPET_STACK.length || insertingSnippet || refreshingBlocks) return;
-  const instances = SNIPPET_STACK.filter((instance) => instance.editor === editor);
+  const session = sessionsByEditor.get(editor);
+  if (!session || session.inserting || session.refreshingBlocks) return;
+  const instances = [...session.snippets];
   const edits = instances.flatMap((instance) => instance.getBlockEdits());
   if (!edits.length) return;
-  refreshingBlocks = true;
+  session.refreshingBlocks = true;
   try {
     await editor.edit(
       (edit) => { for (const { range, text } of edits) edit.replace(range, text); },
@@ -47,10 +43,10 @@ async function refreshSnippetBlocks(editor: vscode.TextEditor) {
     );
   } finally {
     for (const instance of instances) instance.finishBlockEdits();
-    refreshingBlocks = false;
+    session.refreshingBlocks = false;
   }
   // A refreshed block in a child snippet can also change an ancestor's tab stop.
-  await refreshSnippetBlocks(editor);
+  if (sessionsByEditor.get(editor) === session) await refreshSnippetBlocks(editor);
 }
 
 function getLanguageSnippets(document: vscode.TextDocument) {
@@ -136,7 +132,12 @@ export async function expandSnippet(
   snippetExpansion = false,
   matches = [completion]
 ) {
-  if (insertingSnippet) return false;
+  const session: EditorSnippetSession = sessionsByEditor.get(editor) ?? {
+    snippets: [],
+    inserting: false,
+    refreshingBlocks: false,
+  };
+  if (session.inserting) return false;
   let snippetInstance = new HSnippetInstance(
     completion.snippet,
     editor,
@@ -145,11 +146,12 @@ export async function expandSnippet(
   );
 
   const ranges = matches.map((match) => snippetExpansion ? match.completionRange : match.range);
-  const nested = SNIPPET_STACK.some((instance) =>
-    instance.editor === editor && ranges.every((range) => instance.range.contains(range))
+  const nested = session.snippets.some((instance) =>
+    ranges.every((range) => instance.range.contains(range))
   );
   if (!nested && ranges.length > 1) return false;
-  insertingSnippet = true;
+  sessionsByEditor.set(editor, session);
+  session.inserting = true;
   try {
     if (nested && snippetInstance.snippetString.value) {
       // FIXME: Use TextEditor.insertSnippet once microsoft/vscode#322010 is fixed in supported
@@ -181,12 +183,18 @@ export async function expandSnippet(
       }
     }
 
-    if (!nested) dropEditorSnippets(editor);
-    if (snippetInstance.selectedPlaceholder !== 0) SNIPPET_STACK.unshift(snippetInstance);
+    // The editor may have disappeared or left snippet mode during insertion.
+    if (sessionsByEditor.get(editor) === session) {
+      if (!nested) session.snippets.length = 0;
+      if (snippetInstance.selectedPlaceholder !== 0) session.snippets.unshift(snippetInstance);
+    }
     return true;
   } finally {
-    insertingSnippet = false;
-    void refreshSnippetBlocks(editor);
+    session.inserting = false;
+    if (sessionsByEditor.get(editor) === session) {
+      if (session.snippets.length === 0) sessionsByEditor.delete(editor);
+      else void refreshSnippetBlocks(editor);
+    }
   }
 }
 
@@ -264,7 +272,8 @@ export function activate(context: vscode.ExtensionContext) {
 
   context.subscriptions.push(
     vscode.commands.registerCommand('hsnips.leaveSnippet', () => {
-      while (SNIPPET_STACK.length) SNIPPET_STACK.pop();
+      const editor = vscode.window.activeTextEditor;
+      if (editor) sessionsByEditor.delete(editor);
       vscode.commands.executeCommand('leaveSnippet');
     })
   );
@@ -296,10 +305,11 @@ export function activate(context: vscode.ExtensionContext) {
     vscode.commands.registerCommand('hsnips.nextPlaceholder', async () => {
       const editor = vscode.window.activeTextEditor;
       const active = editor && getActiveSnippet(editor);
-      const root = editor && SNIPPET_STACK.filter((instance) => instance.editor === editor).pop();
+      const session = editor && sessionsByEditor.get(editor);
+      const root = session?.snippets[session.snippets.length - 1];
       const finishedRoot = active && !active.nextPlaceholder() && active === root;
       await vscode.commands.executeCommand('jumpToNextSnippetPlaceholder');
-      if (editor && finishedRoot) dropEditorSnippets(editor);
+      if (editor && finishedRoot && sessionsByEditor.get(editor) === session) sessionsByEditor.delete(editor);
     })
   );
 
@@ -333,12 +343,16 @@ export function activate(context: vscode.ExtensionContext) {
     vscode.workspace.onDidChangeTextDocument((e) => {
       if (e.contentChanges.length === 0) return;
 
-      for (const instance of SNIPPET_STACK) {
-        if (instance.editor.document === e.document) instance.update(e.contentChanges);
+      for (const [editor, session] of sessionsByEditor) {
+        if (editor.document === e.document) {
+          for (const instance of session.snippets) instance.update(e.contentChanges);
+        }
       }
 
       const editor = vscode.window.activeTextEditor;
-      if (!editor || editor.document !== e.document || insertingSnippet || refreshingBlocks) return;
+      if (!editor || editor.document !== e.document) return;
+      const session = sessionsByEditor.get(editor);
+      if (session?.inserting || session?.refreshingBlocks) return;
 
       const mainChange = e.contentChanges[0];
       if (e.reason === undefined && mainChange.text.length === 1) {
@@ -370,22 +384,24 @@ export function activate(context: vscode.ExtensionContext) {
 
   // Remove any stale snippet instances.
   context.subscriptions.push(
-    vscode.window.onDidChangeVisibleTextEditors(() => {
-      while (SNIPPET_STACK.length) SNIPPET_STACK.pop();
+    vscode.window.onDidChangeVisibleTextEditors((editors) => {
+      for (const editor of sessionsByEditor.keys()) {
+        if (!editors.includes(editor)) sessionsByEditor.delete(editor);
+      }
     })
   );
 
   context.subscriptions.push(
     vscode.window.onDidChangeTextEditorSelection((e) => {
-      if (insertingSnippet) return;
-      const instances = SNIPPET_STACK.filter((instance) => instance.editor === e.textEditor);
-      const root = instances[instances.length - 1];
+      const session = sessionsByEditor.get(e.textEditor);
+      if (!session || session.inserting) return;
+      const root = session.snippets[session.snippets.length - 1];
       if (!root) return;
       if (!e.selections.some((selection) => root.range.contains(selection))) {
-        dropEditorSnippets(e.textEditor);
+        sessionsByEditor.delete(e.textEditor);
         return;
       }
-      for (const instance of instances) instance.selectPlaceholder(e.selections);
+      for (const instance of session.snippets) instance.selectPlaceholder(e.selections);
     })
   );
 

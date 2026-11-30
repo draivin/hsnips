@@ -207,6 +207,27 @@ async function run() {
       await command('undo');
       await expect(editor, '!');
     });
+
+    await check('opening a split preserves interpolation and tab stops in the active editor', async () => {
+      const editor = await open();
+      await type(editor, 'dd');
+      await expect(editor, '[] [] 0', [1]);
+      await type(editor, 'x');
+      await expect(editor, '[x] [] 1', [2]);
+
+      const sideDocument = await vscode.workspace.openTextDocument({ language: 'plaintext', content: 'side pane' });
+      const sideEditor = await vscode.window.showTextDocument(sideDocument, {
+        viewColumn: vscode.ViewColumn.Beside,
+        preserveFocus: true,
+      });
+      assert.equal(vscode.window.activeTextEditor, editor);
+      assert.ok(vscode.window.visibleTextEditors.includes(sideEditor));
+
+      await type(editor, 'y');
+      await expect(editor, '[xy] [] 2', [3]);
+      await tab();
+      await expect(editor, '[xy] [] 2', [6]);
+    });
   } finally {
     await command('hsnips.leaveSnippet');
     await configuration.update('hsnipsPath', oldPath, vscode.ConfigurationTarget.Global);
