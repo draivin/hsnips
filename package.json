@@ -13,7 +13,7 @@
         "url": "https://github.com/draivin/hsnips/issues"
     },
     "engines": {
-        "vscode": "^1.52.0"
+        "vscode": "^1.120.0"
     },
     "categories": [
         "Snippets",
@@ -112,16 +112,17 @@
         "vscode:prepublish": "npm run compile",
         "compile": "tsc -p ./",
         "test": "npm run compile && node --test src/test/hsnips.test.cjs",
-        "lint": "eslint . --ext .ts,.tsx",
+        "lint": "eslint \"src/**/*.{ts,tsx}\"",
         "watch": "tsc -watch -p ./"
     },
     "devDependencies": {
-        "@types/node": "^15.3.0",
-        "@types/vscode": "^1.52.0",
-        "@typescript-eslint/eslint-plugin": "^4.23.0",
-        "@typescript-eslint/parser": "^4.23.0",
-        "eslint": "^7.17.0",
-        "typescript": "^4.2.4"
+        "@eslint/js": "10.0.1",
+        "@types/node": "22.20.7",
+        "@types/vscode": "1.120.0",
+        "@typescript-eslint/eslint-plugin": "8.74.0",
+        "@typescript-eslint/parser": "8.74.0",
+        "eslint": "10.16.0",
+        "typescript": "5.9.3"
     },
     "dependencies": {
         "open-file-explorer": "^1.0.2"
