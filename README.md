@@ -162,3 +162,8 @@ snippet filename "Current Filename"
 ``rv = require('path').basename(path)``
 endsnippet
 ```
+
+## Development
+
+Run `npm test` after installing dependencies. The tests compile the extension and
+exercise snippet behavior against a mocked VS Code API using Node's test runner.
